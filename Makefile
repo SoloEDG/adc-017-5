@@ -23,4 +23,4 @@ bench: $(LIB)
 sanitize:
 	mkdir -p build
 	$(CXX) -std=c++20 -O1 -g -Wall -Wextra -Wpedantic -fsanitize=address,undefined -fPIC -shared native/ctc.cpp -o build/libctc-sanitize.$(SUFFIX)
-	ASAN_OPTIONS=detect_leaks=0 $(SAN_ENV) ALIGNLAB_CTC_LIB=build/libctc-sanitize.$(SUFFIX) $(PYTHON) -m unittest discover -s tests -p test_kernel.py -v
+	ASAN_OPTIONS=detect_leaks=0 $(SAN_ENV) ALIGNLAB_CTC_LIB=build/libctc-sanitize.$(SUFFIX) $(PYTHON) -m unittest tests.test_kernel tests.test_directional -v

@@ -53,6 +53,59 @@ bool can_skip(const std::vector<size_t>& symbols, size_t state) {
     return state >= 2 && symbols[state] != 0 && symbols[state] != symbols[state - 2];
 }
 
+// Combines up to three log weights as in log_add and also reports the mixture
+// coefficients of the result, so several tangent directions can share the same
+// forward-backward probabilities while each needs only linear arithmetic.
+struct Mixture {
+    LogWeight value;
+    double coefficient[3];
+    size_t reachable;
+};
+
+Mixture combine_terms(const LogWeight terms[3], int scale) {
+    Mixture result{unreachable, {0.0, 0.0, 0.0}, 0};
+    size_t indices[3];
+    for (size_t i = 0; i < 3; ++i) {
+        if (terms[i].high != unreachable.high) {
+            indices[result.reachable++] = i;
+        }
+    }
+    if (result.reachable == 0) {
+        return result;
+    }
+
+    size_t top = indices[0];
+    for (size_t i = 1; i < result.reachable; ++i) {
+        const size_t candidate = indices[i];
+        if (terms[candidate] < terms[top] || terms[top] < terms[candidate]) {
+            if (terms[top] < terms[candidate]) {
+                top = candidate;
+            }
+        }
+    }
+
+    const LogWeight offset{-terms[top].high, -terms[top].low};
+    double smaller_mass = 0.0;
+    result.coefficient[top] = std::exp(natural_log(terms[top] + offset, scale));
+    for (size_t i = 0; i < result.reachable; ++i) {
+        const size_t index = indices[i];
+        if (index == top) {
+            continue;
+        }
+        const double difference = natural_log(terms[index] + offset, scale);
+        const double weight = std::exp(difference);
+        result.coefficient[index] = weight;
+        smaller_mass += weight;
+    }
+
+    const double total_mass = result.coefficient[top] + smaller_mass;
+    for (double& coefficient : result.coefficient) {
+        coefficient /= total_mass;
+    }
+    result.value = terms[top] + LogWeight{std::scalbn(std::log1p(smaller_mass), -scale)};
+    return result;
+}
+
 }  // namespace
 
 ctc_status ctc_align(
@@ -201,6 +254,278 @@ ctc_status ctc_align(
                     previous_beta[s] = outgoing;
                 }
                 beta.swap(previous_beta);
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        return CTC_ALLOCATION_FAILED;
+    } catch (const std::length_error&) {
+        return CTC_ALLOCATION_FAILED;
+    }
+
+    return CTC_OK;
+}
+
+ctc_status ctc_directional(
+    const double* logits, size_t frames, size_t vocab,
+    const size_t* labels, size_t label_count,
+    const double* directions, size_t direction_count,
+    double* response
+) {
+    const size_t max_cells = std::vector<LogWeight>().max_size();
+    const size_t cells = frames * vocab;
+    if (vocab == 0 || direction_count == 0 || response == nullptr ||
+        frames > max_cells / vocab || label_count > (max_cells - 1) / 2 ||
+        (label_count != 0 && labels == nullptr)) {
+        return CTC_INVALID_INPUT;
+    }
+    if (direction_count > max_cells || frames > max_cells / direction_count) {
+        return CTC_INVALID_INPUT;
+    }
+    if (cells != 0 && (logits == nullptr || directions == nullptr)) {
+        return CTC_INVALID_INPUT;
+    }
+
+    size_t minimum_frames = label_count;
+    for (size_t i = 0; i < label_count; ++i) {
+        if (labels[i] == 0 || labels[i] >= vocab) {
+            return CTC_INVALID_INPUT;
+        }
+        if (i > 0 && labels[i] == labels[i - 1]) {
+            ++minimum_frames;
+        }
+    }
+    for (size_t i = 0; i < direction_count * cells; ++i) {
+        if (!std::isfinite(directions[i]) || directions[i] < -1.0 || directions[i] > 1.0) {
+            return CTC_INVALID_INPUT;
+        }
+    }
+    for (size_t i = 0; i < cells; ++i) {
+        if (!std::isfinite(logits[i])) {
+            return CTC_INVALID_INPUT;
+        }
+    }
+
+    if (frames < minimum_frames) {
+        std::fill_n(response, direction_count * cells, 0.0);
+        return CTC_INFEASIBLE;
+    }
+    if (frames == 0) {
+        return CTC_OK;
+    }
+
+    const size_t states = 2 * label_count + 1;
+    if (frames > max_cells / states || states > max_cells / direction_count ||
+        cells > max_cells / direction_count) {
+        return CTC_INVALID_INPUT;
+    }
+
+    try {
+        std::vector<size_t> symbols(states, 0);
+        for (size_t i = 0; i < label_count; ++i) {
+            symbols[2 * i + 1] = labels[i];
+        }
+
+        const int scale = static_cast<int>(std::bit_width(frames)) + 2;
+
+        // Base log-softmax weights, probabilities, and the tangent of the
+        // log-softmax along every direction. A frame-constant direction has
+        // zero log tangent, which makes its whole response vanish.
+        std::vector<LogWeight> log_probabilities(cells);
+        std::vector<double> probabilities(cells);
+        std::vector<double> log_tangent(direction_count * cells, 0.0);
+        for (size_t t = 0; t < frames; ++t) {
+            const double* row = logits + t * vocab;
+            LogWeight* log_row = log_probabilities.data() + t * vocab;
+            const double* maximum = std::max_element(row, row + vocab);
+            const double peak = std::scalbn(*maximum, -scale);
+            double remaining_mass = 0.0;
+            for (size_t k = 0; k < vocab; ++k) {
+                log_row[k] = LogWeight{std::scalbn(row[k], -scale)} + LogWeight{-peak};
+                if (row + k != maximum) {
+                    remaining_mass += std::exp(natural_log(log_row[k], scale));
+                }
+            }
+            const LogWeight normalization{-std::scalbn(std::log1p(remaining_mass), -scale)};
+            for (size_t k = 0; k < vocab; ++k) {
+                log_row[k] = log_row[k] + normalization;
+                probabilities[t * vocab + k] = std::exp(natural_log(log_row[k], scale));
+            }
+
+            for (size_t d = 0; d < direction_count; ++d) {
+                const double* drow = directions + (d * frames + t) * vocab;
+                double* tangent = log_tangent.data() + (d * frames + t) * vocab;
+                double mean_direction = 0.0;
+                for (size_t k = 0; k < vocab; ++k) {
+                    mean_direction += probabilities[t * vocab + k] * drow[k];
+                }
+                for (size_t k = 0; k < vocab; ++k) {
+                    tangent[k] = drow[k] - mean_direction;
+                }
+            }
+        }
+
+        // Tangent forward recursion; the base alpha recursion follows the
+        // same mixture rule used by ctc_align.
+        std::vector<LogWeight> alpha(frames * states, unreachable);
+        std::vector<double> tangent_alpha(direction_count * frames * states, 0.0);
+        alpha[0] = log_probabilities[0];
+        if (states > 1) {
+            alpha[1] = log_probabilities[symbols[1]];
+        }
+        for (size_t d = 0; d < direction_count; ++d) {
+            tangent_alpha[d * frames * states] = log_tangent[d * frames * vocab + symbols[0]];
+            if (states > 1) {
+                tangent_alpha[d * frames * states + 1] =
+                    log_tangent[d * frames * vocab + symbols[1]];
+            }
+        }
+
+        for (size_t t = 1; t < frames; ++t) {
+            const LogWeight* previous = alpha.data() + (t - 1) * states;
+            LogWeight* current = alpha.data() + t * states;
+            for (size_t s = 0; s < states; ++s) {
+                LogWeight terms[3] = {unreachable, unreachable, unreachable};
+                size_t slots[3];
+                size_t count = 0;
+                terms[count] = previous[s];
+                slots[count] = s;
+                ++count;
+                if (s > 0) {
+                    terms[count] = previous[s - 1];
+                    slots[count] = s - 1;
+                    ++count;
+                }
+                if (can_skip(symbols, s)) {
+                    terms[count] = previous[s - 2];
+                    slots[count] = s - 2;
+                    ++count;
+                }
+
+                Mixture mixture = combine_terms(terms, scale);
+                current[s] = mixture.value + log_probabilities[t * vocab + symbols[s]];
+                for (size_t d = 0; d < direction_count; ++d) {
+                    const double* previous_t =
+                        tangent_alpha.data() + (d * frames + t - 1) * states;
+                    double* current_t = tangent_alpha.data() + (d * frames + t) * states;
+                    double incoming_tangent = 0.0;
+                    for (size_t i = 0; i < count; ++i) {
+                        incoming_tangent += mixture.coefficient[i] * previous_t[slots[i]];
+                    }
+                    current_t[s] =
+                        incoming_tangent + log_tangent[(d * frames + t) * vocab + symbols[s]];
+                }
+            }
+        }
+
+        // Tangent backward recursion. beta excludes the current frame
+        // emission: at frame t it covers frames t+1 onward, exactly as in
+        // ctc_align, so the update at frame t uses frame t's own emission.
+        std::vector<LogWeight> beta(states, unreachable);
+        std::vector<LogWeight> previous_beta(states);
+        std::vector<double> tangent_beta(direction_count * states, 0.0);
+        std::vector<double> previous_tangent_beta(direction_count * states, 0.0);
+        beta[states - 1] = {0.0};
+        if (states > 1) {
+            beta[states - 2] = {0.0};
+        }
+
+        std::vector<double> frame_weights(states);
+        std::vector<double> tangent_gamma(states);
+
+        for (size_t t = frames; t-- > 0;) {
+            const LogWeight* alpha_row = alpha.data() + t * states;
+            const LogWeight* log_row = log_probabilities.data() + t * vocab;
+            const double* probability_row = probabilities.data() + t * vocab;
+
+            // gamma(t, s) = alpha[t][s] * beta[s] / Z, where beta starts at t+1.
+            LogWeight peak = unreachable;
+            for (size_t s = 0; s < states; ++s) {
+                peak = std::max(peak, alpha_row[s] + beta[s]);
+            }
+            const LogWeight offset{-peak.high, -peak.low};
+            double mass = 0.0;
+            for (size_t s = 0; s < states; ++s) {
+                if (alpha_row[s].high == unreachable.high ||
+                    beta[s].high == unreachable.high) {
+                    frame_weights[s] = 0.0;
+                    continue;
+                }
+                frame_weights[s] =
+                    std::exp(natural_log(alpha_row[s] + beta[s] + offset, scale));
+                mass += frame_weights[s];
+            }
+
+            for (size_t d = 0; d < direction_count; ++d) {
+                const double* tangent_alpha_row =
+                    tangent_alpha.data() + (d * frames + t) * states;
+                const double* tangent_beta_row = tangent_beta.data() + d * states;
+                double tangent_log_mass = 0.0;
+                for (size_t s = 0; s < states; ++s) {
+                    tangent_gamma[s] = tangent_alpha_row[s] + tangent_beta_row[s];
+                    tangent_log_mass += (frame_weights[s] / mass) * tangent_gamma[s];
+                }
+
+                double* response_row = response + (d * frames + t) * vocab;
+                std::fill_n(response_row, vocab, 0.0);
+                for (size_t s = 0; s < states; ++s) {
+                    response_row[symbols[s]] +=
+                        (frame_weights[s] / mass) * (tangent_gamma[s] - tangent_log_mass);
+                }
+
+                const double* tangent_log_row =
+                    log_tangent.data() + (d * frames + t) * vocab;
+                for (size_t k = 0; k < vocab; ++k) {
+                    // Pairwise form keeps tiny residuals nonzero even when the
+                    // dominant softmax probability rounds to exactly one.
+                    double softmax_tangent = 0.0;
+                    for (size_t j = 0; j < vocab; ++j) {
+                        softmax_tangent +=
+                            probability_row[k] * probability_row[j] *
+                            (tangent_log_row[k] - tangent_log_row[j]);
+                    }
+                    response_row[k] = softmax_tangent - response_row[k];
+                }
+            }
+
+            if (t > 0) {
+                for (size_t s = 0; s < states; ++s) {
+                    LogWeight terms[3] = {unreachable, unreachable, unreachable};
+                    size_t slots[3];
+                    size_t count = 0;
+                    terms[count] = beta[s] + log_row[symbols[s]];
+                    slots[count] = s;
+                    ++count;
+                    if (s + 1 < states) {
+                        terms[count] = beta[s + 1] + log_row[symbols[s + 1]];
+                        slots[count] = s + 1;
+                        ++count;
+                    }
+                    if (s + 2 < states && can_skip(symbols, s + 2)) {
+                        terms[count] = beta[s + 2] + log_row[symbols[s + 2]];
+                        slots[count] = s + 2;
+                        ++count;
+                    }
+
+                    Mixture mixture = combine_terms(terms, scale);
+                    previous_beta[s] = mixture.value;
+                    for (size_t d = 0; d < direction_count; ++d) {
+                        const double* tangent_beta_row = tangent_beta.data() + d * states;
+                        double* previous_tangent_row =
+                            previous_tangent_beta.data() + d * states;
+                        const double* tangent_log_row =
+                            log_tangent.data() + (d * frames + t) * vocab;
+                        double outgoing_tangent = 0.0;
+                        for (size_t i = 0; i < count; ++i) {
+                            outgoing_tangent +=
+                                mixture.coefficient[i] *
+                                (tangent_beta_row[slots[i]] +
+                                 tangent_log_row[symbols[slots[i]]]);
+                        }
+                        previous_tangent_row[s] = outgoing_tangent;
+                    }
+                }
+                beta.swap(previous_beta);
+                tangent_beta.swap(previous_tangent_beta);
             }
         }
     } catch (const std::bad_alloc&) {

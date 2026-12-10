@@ -23,6 +23,21 @@ enum ctc_status ctc_align(
     double* loss, double* gradient, double* posterior
 );
 
+// Directional derivatives of the loss gradient: for every direction d, the
+// response buffer holds J_v softmax(logits) minus the tangent of the frame-wise
+// symbol posterior, which equals the derivative of grad(loss) along direction d.
+// Directions are row-major doubles of shape direction_count * frames * vocab
+// and every component must be finite and in [-1, 1]; response has the same
+// shape. A direction constant within a frame is a zero-response null direction.
+// Infeasible targets yield CTC_INFEASIBLE and a zero-filled response; a
+// feasible alignment whose loss overflows still returns a finite response.
+enum ctc_status ctc_directional(
+    const double* logits, size_t frames, size_t vocab,
+    const size_t* labels, size_t label_count,
+    const double* directions, size_t direction_count,
+    double* response
+);
+
 #ifdef __cplusplus
 }
 #endif
